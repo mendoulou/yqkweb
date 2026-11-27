@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>一起看 Web</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <button class="brand" id="brand" type="button">一起看<span>Web</span></button>
+    <form class="searchbar" id="searchForm">
+      <input id="searchInput" type="search" placeholder="搜索电影、电视剧、动漫…" autocomplete="off">
+      <button type="submit" class="search-btn">搜索</button>
+    </form>
+    <button class="home-btn" id="homeBtn" type="button">首页</button>
+    <button class="home-btn" id="historyBtn" type="button">历史</button>
+    <button class="home-btn" id="favBtn" type="button">收藏</button>
+  </header>
+
+  <main id="main">
+    <nav id="categoryNav" class="category-nav"></nav>
+    <section id="homeView" class="view"></section>
+    <section id="categoryView" class="view hidden"></section>
+    <section id="searchView" class="view hidden"></section>
+    <section id="favoritesView" class="view hidden"></section>
+    <section id="historyView" class="view hidden"></section>
+    <section id="detailView" class="view hidden"></section>
+  </main>
+
+  <div id="playerOverlay" class="player-overlay hidden">
+    <div class="player-shell" id="playerShell">
+      <div class="player-top">
+        <div class="player-title" id="playerTitle"></div>
+        <div class="player-actions">
+          <button id="copyStream" class="ghost-btn" type="button">复制地址</button>
+          <button id="playerClose" class="icon-btn" type="button" aria-label="关闭">✕</button>
+        </div>
+      </div>
+      <div class="video-wrap">
+        <video id="video" controls playsinline></video>
+        <div id="playerStatus" class="player-status"></div>
+      </div>
+      <div class="player-bottom">
+        <div id="qualityRow" class="chip-row"></div>
+        <div class="player-nav">
+          <button id="restartBtn" class="ghost-btn" type="button">从头播放</button>
+          <button id="prevEp" class="ghost-btn" type="button">上一集</button>
+          <button id="nextEp" class="ghost-btn" type="button">下一集</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="hls.min.js"></script>
+  <script src="app.js?v=20261127b"></script>
+</body>
+</html>
