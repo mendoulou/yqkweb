@@ -47,6 +47,7 @@ const CATEGORIES = [
 const LS_FAV = "yqk_favorites_v1";
 const LS_HISTORY = "yqk_history_v1";
 const LS_PROGRESS = "yqk_progress_v1";
+const LS_FLOAT = "yqk_float_v1";
 
 function readJSON(key, fallback) {
   try {
@@ -1095,6 +1096,10 @@ function closePlayer() {
   video.pause();
   video.removeAttribute("src");
   video.load();
+  exitFloat(false);
+  if (document.pictureInPictureElement && document.exitPictureInPicture) {
+    document.exitPictureInPicture().catch(() => {});
+  }
   $("#playerOverlay").classList.add("hidden");
   state.playing = null;
   setPlayerStatus("");
@@ -1124,6 +1129,7 @@ $("#favBtn").addEventListener("click", showFavorites);
 $("#playerClose").addEventListener("click", closePlayer);
 $("#copyStream").addEventListener("click", copyStream);
 $("#playerOverlay").addEventListener("click", (e) => {
+  if (isFloating()) return;
   if (e.target === $("#playerOverlay")) closePlayer();
 });
 document.addEventListener("keydown", (e) => {
@@ -1133,6 +1139,304 @@ document.addEventListener("keydown", (e) => {
 /* Progress: save every ~5s, resume on loadedmetadata, clear on finish. */
 const videoEl = $("#video");
 let lastSaveAt = 0;
+
+/* ------------------------------------------------------------------ */
+/* floating player / picture-in-picture                                */
+/* ------------------------------------------------------------------ */
+const playerOverlay = $("#playerOverlay");
+const playerShell = $("#playerShell");
+const playerTop = $("#playerTop");
+const floatBtn = $("#floatBtn");
+const pipBtn = $("#pipBtn");
+const resizeHandle = $("#resizeHandle");
+const FLOAT_MARGIN = 12;
+const FLOAT_BAR_HIDE_MS = 2500;
+let floatGesture = null;
+let floatHideTimer = null;
+
+function isFloating() {
+  return playerOverlay.classList.contains("floating");
+}
+
+function clampNumber(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function maxFloatWidth() {
+  const byWidth = window.innerWidth - FLOAT_MARGIN * 2;
+  // The title bar overlays the video, so only the video height matters.
+  const byHeight = (window.innerHeight - FLOAT_MARGIN * 2 - 2) * (16 / 9);
+  return Math.max(240, Math.min(byWidth, byHeight));
+}
+
+function clearFloatBarTimer() {
+  if (floatHideTimer) {
+    clearTimeout(floatHideTimer);
+    floatHideTimer = null;
+  }
+}
+
+function scheduleFloatBarHide() {
+  clearFloatBarTimer();
+  if (!isFloating() || !state.playing || videoEl.paused) return;
+  floatHideTimer = setTimeout(() => {
+    floatHideTimer = null;
+    if (!isFloating() || !state.playing || videoEl.paused) return;
+    if (floatGesture) return;
+    if (playerTop.contains(document.activeElement)) {
+      showFloatBar(true);
+      return;
+    }
+    playerOverlay.classList.add("title-hidden");
+  }, FLOAT_BAR_HIDE_MS);
+}
+
+function showFloatBar(autoHide = true) {
+  if (!isFloating()) return;
+  playerOverlay.classList.remove("title-hidden");
+  clearFloatBarTimer();
+  if (autoHide) scheduleFloatBarHide();
+}
+
+function placeFloat(width, x, y) {
+  playerShell.style.width = Math.round(width) + "px";
+  const h = playerShell.offsetHeight;
+  const maxX = Math.max(FLOAT_MARGIN, window.innerWidth - width - FLOAT_MARGIN);
+  const maxY = Math.max(FLOAT_MARGIN, window.innerHeight - h - FLOAT_MARGIN);
+  const left = clampNumber(Number.isFinite(x) ? x : maxX, FLOAT_MARGIN, maxX);
+  const top = clampNumber(Number.isFinite(y) ? y : maxY, FLOAT_MARGIN, maxY);
+  playerShell.style.left = Math.round(left) + "px";
+  playerShell.style.top = Math.round(top) + "px";
+}
+
+function saveFloatGeometry() {
+  if (!isFloating()) return;
+  const rect = playerShell.getBoundingClientRect();
+  writeJSON(LS_FLOAT, {
+    w: Math.round(rect.width),
+    x: Math.round(rect.left),
+    y: Math.round(rect.top),
+  });
+}
+
+function enterFloat() {
+  if (!state.playing || isFloating()) return;
+  playerOverlay.classList.add("floating");
+  floatBtn.textContent = "还原";
+  const saved = readJSON(LS_FLOAT, null);
+  const vw = window.innerWidth;
+  const minW = Math.min(300, vw - FLOAT_MARGIN * 2);
+  const width = clampNumber(
+    saved && Number.isFinite(saved.w) ? saved.w : Math.min(480, Math.max(320, vw * 0.32)),
+    minW,
+    maxFloatWidth()
+  );
+  playerShell.style.width = Math.round(width) + "px";
+  const h = playerShell.offsetHeight;
+  const x = saved && Number.isFinite(saved.x) ? saved.x : vw - width - FLOAT_MARGIN;
+  const y = saved && Number.isFinite(saved.y) ? saved.y : window.innerHeight - h - FLOAT_MARGIN;
+  placeFloat(width, x, y);
+  saveFloatGeometry();
+  showFloatBar(true);
+  showToast("已切换为浮窗：拖标题栏移动，拖右下角缩放");
+}
+
+function exitFloat(notify = false) {
+  if (!isFloating()) return;
+  clearFloatBarTimer();
+  playerOverlay.classList.remove("floating", "dragging", "title-hidden");
+  floatBtn.textContent = "浮窗";
+  playerShell.style.width = "";
+  playerShell.style.left = "";
+  playerShell.style.top = "";
+  floatGesture = null;
+  if (notify) showToast("已还原播放器");
+}
+
+floatBtn.addEventListener("click", () => {
+  if (isFloating()) exitFloat(true);
+  else enterFloat();
+});
+
+/* In float mode the title bar behaves like the native controls: auto-hide
+   while playing, reappear on pointer movement, stay visible when paused. */
+playerShell.addEventListener("pointerenter", () => {
+  if (isFloating()) showFloatBar(true);
+});
+playerShell.addEventListener("pointermove", (e) => {
+  if (!isFloating()) return;
+  showFloatBar(!e.target.closest("#playerTop"));
+});
+playerShell.addEventListener("pointerdown", () => {
+  if (isFloating()) showFloatBar(true);
+});
+playerShell.addEventListener("pointerleave", () => {
+  if (isFloating()) scheduleFloatBarHide();
+});
+playerTop.addEventListener("pointerenter", () => {
+  if (isFloating()) showFloatBar(false);
+});
+playerTop.addEventListener("pointerleave", () => {
+  if (isFloating()) scheduleFloatBarHide();
+});
+playerTop.addEventListener("focusin", () => {
+  if (isFloating()) showFloatBar(false);
+});
+playerTop.addEventListener("focusout", () => {
+  if (isFloating()) scheduleFloatBarHide();
+});
+
+videoEl.addEventListener("play", () => {
+  if (isFloating()) showFloatBar(true);
+});
+videoEl.addEventListener("pause", () => {
+  if (isFloating()) showFloatBar(false);
+});
+videoEl.addEventListener("ended", () => {
+  if (isFloating()) showFloatBar(false);
+});
+
+playerTop.addEventListener("pointerdown", (e) => {
+  if (!isFloating() || e.button !== 0 || e.target.closest("button")) return;
+  e.preventDefault();
+  showFloatBar(false);
+  const rect = playerShell.getBoundingClientRect();
+  floatGesture = {
+    type: "move",
+    id: e.pointerId,
+    sx: e.clientX,
+    sy: e.clientY,
+    left: rect.left,
+    top: rect.top,
+  };
+  try { playerTop.setPointerCapture(e.pointerId); } catch {}
+  playerOverlay.classList.add("dragging");
+});
+
+playerTop.addEventListener("pointermove", (e) => {
+  const g = floatGesture;
+  if (!g || g.type !== "move" || e.pointerId !== g.id) return;
+  e.preventDefault();
+  const w = playerShell.offsetWidth;
+  const h = playerShell.offsetHeight;
+  const x = clampNumber(
+    g.left + e.clientX - g.sx,
+    FLOAT_MARGIN,
+    Math.max(FLOAT_MARGIN, window.innerWidth - w - FLOAT_MARGIN)
+  );
+  const y = clampNumber(
+    g.top + e.clientY - g.sy,
+    FLOAT_MARGIN,
+    Math.max(FLOAT_MARGIN, window.innerHeight - h - FLOAT_MARGIN)
+  );
+  playerShell.style.left = Math.round(x) + "px";
+  playerShell.style.top = Math.round(y) + "px";
+});
+
+function endFloatMove(e) {
+  const g = floatGesture;
+  if (!g || g.type !== "move" || e.pointerId !== g.id) return;
+  floatGesture = null;
+  playerOverlay.classList.remove("dragging");
+  try { playerTop.releasePointerCapture(e.pointerId); } catch {}
+  saveFloatGeometry();
+  showFloatBar(playerTop.matches(":hover") ? false : true);
+}
+playerTop.addEventListener("pointerup", endFloatMove);
+playerTop.addEventListener("pointercancel", endFloatMove);
+
+playerTop.addEventListener("dblclick", (e) => {
+  if (isFloating() && !e.target.closest("button")) exitFloat(true);
+});
+
+resizeHandle.addEventListener("pointerdown", (e) => {
+  if (!isFloating() || e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  showFloatBar(false);
+  const rect = playerShell.getBoundingClientRect();
+  floatGesture = {
+    type: "resize",
+    id: e.pointerId,
+    sx: e.clientX,
+    sy: e.clientY,
+    w: rect.width,
+    left: rect.left,
+    top: rect.top,
+  };
+  try { resizeHandle.setPointerCapture(e.pointerId); } catch {}
+  playerOverlay.classList.add("dragging");
+});
+
+resizeHandle.addEventListener("pointermove", (e) => {
+  const g = floatGesture;
+  if (!g || g.type !== "resize" || e.pointerId !== g.id) return;
+  e.preventDefault();
+  const dx = e.clientX - g.sx;
+  const dy = e.clientY - g.sy;
+  // Resize on the dominant axis, keeping the video at 16:9.
+  const byX = dx;
+  const byY = dy * (16 / 9);
+  const delta = Math.abs(byX) >= Math.abs(byY) ? byX : byY;
+  const minW = Math.min(280, window.innerWidth - FLOAT_MARGIN * 2);
+  const maxByWidth = window.innerWidth - g.left - FLOAT_MARGIN;
+  const maxByHeight = (window.innerHeight - g.top - FLOAT_MARGIN - 2) * (16 / 9);
+  const maxW = Math.max(minW, Math.min(maxByWidth, maxByHeight));
+  const w = clampNumber(g.w + delta, minW, maxW);
+  playerShell.style.width = Math.round(w) + "px";
+});
+
+function endFloatResize(e) {
+  const g = floatGesture;
+  if (!g || g.type !== "resize" || e.pointerId !== g.id) return;
+  floatGesture = null;
+  playerOverlay.classList.remove("dragging");
+  try { resizeHandle.releasePointerCapture(e.pointerId); } catch {}
+  saveFloatGeometry();
+  showFloatBar(true);
+}
+resizeHandle.addEventListener("pointerup", endFloatResize);
+resizeHandle.addEventListener("pointercancel", endFloatResize);
+
+window.addEventListener("resize", () => {
+  if (!isFloating()) return;
+  const w = Math.min(playerShell.offsetWidth, maxFloatWidth());
+  playerShell.style.width = Math.round(w) + "px";
+  const h = playerShell.offsetHeight;
+  const left = clampNumber(
+    parseFloat(playerShell.style.left) || 0,
+    FLOAT_MARGIN,
+    Math.max(FLOAT_MARGIN, window.innerWidth - w - FLOAT_MARGIN)
+  );
+  const top = clampNumber(
+    parseFloat(playerShell.style.top) || 0,
+    FLOAT_MARGIN,
+    Math.max(FLOAT_MARGIN, window.innerHeight - h - FLOAT_MARGIN)
+  );
+  playerShell.style.left = Math.round(left) + "px";
+  playerShell.style.top = Math.round(top) + "px";
+  saveFloatGeometry();
+});
+
+/* Native picture-in-picture: an OS-level float that is resizable by the OS. */
+function syncPipButton() {
+  pipBtn.textContent = document.pictureInPictureElement ? "退出画中画" : "画中画";
+}
+if (!document.pictureInPictureEnabled || !videoEl.requestPictureInPicture) {
+  pipBtn.classList.add("hidden");
+} else {
+  pipBtn.addEventListener("click", async () => {
+    if (!state.playing) return;
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else await videoEl.requestPictureInPicture();
+    } catch (e) {
+      showToast("画中画打开失败：" + (e.message || e.name || "未知错误"), true);
+    }
+  });
+  videoEl.addEventListener("enterpictureinpicture", syncPipButton);
+  videoEl.addEventListener("leavepictureinpicture", syncPipButton);
+}
 
 function tryResume() {
   if (!state.playing) return;

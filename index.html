@@ -30,10 +30,12 @@
 
   <div id="playerOverlay" class="player-overlay hidden">
     <div class="player-shell" id="playerShell">
-      <div class="player-top">
+      <div class="player-top" id="playerTop">
         <div class="player-title" id="playerTitle"></div>
         <div class="player-actions">
           <button id="copyStream" class="ghost-btn" type="button">复制地址</button>
+          <button id="pipBtn" class="ghost-btn" type="button">画中画</button>
+          <button id="floatBtn" class="ghost-btn" type="button">浮窗</button>
           <button id="playerClose" class="icon-btn" type="button" aria-label="关闭">✕</button>
         </div>
       </div>
@@ -49,12 +51,13 @@
           <button id="nextEp" class="ghost-btn" type="button">下一集</button>
         </div>
       </div>
+      <div id="resizeHandle" class="resize-handle" title="拖动调整大小"></div>
     </div>
   </div>
 
   <div id="toast" class="toast hidden"></div>
 
   <script src="hls.min.js"></script>
-  <script src="app.js?v=20261127b"></script>
+  <script src="app.js?v=20261128b"></script>
 </body>
 </html>
