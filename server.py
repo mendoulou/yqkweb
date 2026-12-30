@@ -10,6 +10,7 @@ proxies HLS manifests/segments so the browser can play without CORS or
 certificate problems.  It is a personal LAN client: bind 127.0.0.1 by default.
 """
 import argparse
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -36,8 +37,9 @@ except ModuleNotFoundError:
 
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
-API_LOCK = threading.Lock()
+API_LOCK = threading.Lock()  # serializes upstream client refresh (re-discover)
 CLIENT = None
+CLIENT_EPOCH = 0
 HOME_LOCK = threading.Lock()
 HOME_CACHE = {"t": 0.0, "data": None}
 CATEGORY_LOCK = threading.Lock()
@@ -62,17 +64,104 @@ PLACEHOLDER_SVG = (
 # --------------------------------------------------------------------------- #
 # yqk API helpers
 # --------------------------------------------------------------------------- #
-def init_client():
-    global CLIENT
-    c = yqk.YQK()
+PROBE_TIMEOUT = 10  # per-candidate timeout while (re)discovering a live base
+API_TIMEOUT = 45    # normal upstream request timeout (slow upstream calls hit ~27s)
+
+
+def _new_client(skip_base=None):
+    """Discover candidate API domains and probe them in parallel.
+
+    Returns a ready YQK client bound to the first candidate (in config order,
+    the known-bad base last) whose basic/init answers, or None. Probing runs
+    concurrently so a dead domain costs at most PROBE_TIMEOUT, not N*timeout.
+    """
+    probe = yqk.YQK(timeout=PROBE_TIMEOUT)
     with contextlib.redirect_stdout(io.StringIO()):
-        c.ensure(login=False)
+        probe.discover()
+    cands = list(probe.candidates or [])
+    if skip_base:
+        bad = skip_base.rstrip("/")
+        cands = ([d for d in cands if d.rstrip("/") != bad]
+                 + [d for d in cands if d.rstrip("/") == bad])
+    if not cands:
+        return None
+    cfg = getattr(probe, "cfg", None)
+    found = {}
+    found_lock = threading.Lock()
+
+    def probe_one(dom):
+        c = yqk.YQK(timeout=PROBE_TIMEOUT)
+        c.cfg = cfg
+        c.candidates = [dom]
+        # NB: no contextlib.redirect_stdout here - it swaps sys.stdout globally
+        # and is not thread-safe; yqk's one-line init print is harmless noise.
+        try:
+            c.init()  # targets = [dom] only
+        except Exception:
+            return
+        if c.base:
+            with found_lock:
+                found.setdefault(dom, c)
+
+    for d in cands:
+        threading.Thread(target=probe_one, args=(d,), daemon=True).start()
+    deadline = time.time() + PROBE_TIMEOUT + 4
+    while time.time() < deadline:
+        with found_lock:
+            if found:
+                break
+        time.sleep(0.1)
+    winner = next((found[d] for d in cands if d in found), None)
+    if winner is None:
+        return None
+    winner.http.timeout = API_TIMEOUT
+    winner.candidates = list(probe.candidates or [])
+    return winner
+
+
+def init_client():
+    global CLIENT, CLIENT_EPOCH
+    c = _new_client()
+    if c is None:
+        raise SystemExit("no live API domain")
     CLIENT = c
+    CLIENT_EPOCH += 1
+
+
+def _call(client, path, params):
+    j = client.api(path, **params)
+    if isinstance(j, dict) and "_raw" in j:
+        raise RuntimeError("bad upstream response: HTTP %s" % j.get("_status"))
+    return j
 
 
 def api(path, **params):
-    with API_LOCK:
-        return CLIENT.api(path, **params)
+    """Call the upstream yqk API with one automatic failover.
+
+    The upstream API domains rotate and die. If a call fails at the transport
+    level (timeout, connection reset, non-JSON answer) the client is rebuilt
+    on a fresh live domain and the call is retried once. Concurrent failures
+    share one refresh (guarded by API_LOCK + CLIENT_EPOCH).
+    """
+    global CLIENT, CLIENT_EPOCH
+    client, epoch = CLIENT, CLIENT_EPOCH
+    try:
+        return _call(client, path, params)
+    except Exception as err:
+        with API_LOCK:
+            if CLIENT_EPOCH == epoch:  # nobody refreshed while we waited
+                bad = client.base if client else None
+                fresh = _new_client(skip_base=bad)
+                if fresh is not None:
+                    CLIENT = fresh
+                    CLIENT_EPOCH += 1
+                    print("[!] upstream api failed (%s: %s); switched base %s -> %s"
+                          % (type(err).__name__, err, bad, fresh.base), flush=True)
+            client = CLIENT
+        try:
+            return _call(client, path, params)
+        except Exception:
+            raise err
 
 
 def norm_vod(v):
@@ -99,16 +188,23 @@ def home_data():
         cached = HOME_CACHE["data"]
         if cached is not None and now - HOME_CACHE["t"] < 120:
             return cached
-    j = api("/v2/api/home/header")
-    if not j.get("result"):
-        return {"error": j.get("msg") or "首页接口失败"}
-    header = j.get("data") or {}
-    j = api("/v2/api/home/firstScreen")
-    if not j.get("result"):
-        return {"error": j.get("msg") or "首页接口失败"}
-    first = j.get("data") or {}
-    j = api("/v2/api/home/body")
-    body = (j.get("data") or {}) if j.get("result") else {}
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+    try:
+        f_header = ex.submit(api, "/v2/api/home/header")
+        f_first = ex.submit(api, "/v2/api/home/firstScreen")
+        f_body = ex.submit(api, "/v2/api/home/body")
+        j = f_header.result()
+        if not j.get("result"):
+            return {"error": j.get("msg") or "home api failed"}
+        header = j.get("data") or {}
+        j = f_first.result()
+        if not j.get("result"):
+            return {"error": j.get("msg") or "home api failed"}
+        first = j.get("data") or {}
+        jb = f_body.result()
+        body = (jb.get("data") or {}) if jb.get("result") else {}
+    finally:
+        ex.shutdown(wait=False)
 
     hot = [x for x in (norm_vod(v) for v in (first.get("hotVodList") or [])) if x]
     topics = []
@@ -182,7 +278,31 @@ def search_data(q):
     return {"items": [x for x in (norm_vod(v) for v in items) if x]}
 
 
+DETAIL_LOCK = threading.Lock()
+DETAIL_CACHE = {}  # vodId -> (time, data)
+QUALITY_LOCK = threading.Lock()
+QUALITY_CACHE = {}  # (vodId, epId) -> (time, qualities)
+CACHE_TTL = 120
+
+
+def _cache_get(lock, cache, key):
+    now = time.time()
+    with lock:
+        item = cache.get(key)
+        if item and now - item[0] < CACHE_TTL:
+            return item[1]
+    return None
+
+
+def _cache_put(lock, cache, key, val):
+    with lock:
+        cache[key] = (time.time(), val)
+
+
 def detail_data(vod_id):
+    hit = _cache_get(DETAIL_LOCK, DETAIL_CACHE, vod_id)
+    if hit is not None:
+        return hit
     j = api("/v2/api/vodInfo/index", vodId=vod_id)
     if not j.get("result"):
         return {"error": j.get("msg") or "获取详情失败"}
@@ -199,7 +319,7 @@ def detail_data(vod_id):
             "episodes": eps,
             "count": len(eps),
         })
-    return {
+    result = {
         "id": d.get("vodId") or vod_id,
         "name": d.get("vodName") or "",
         "cover": d.get("coverImg") or "",
@@ -212,11 +332,17 @@ def detail_data(vod_id):
             str(x) for x in (d.get("year"), d.get("areaName")) if x),
         "players": players,
     }
+    _cache_put(DETAIL_LOCK, DETAIL_CACHE, vod_id, result)
+    return result
 
 
 def quality_list(vod_id, ep_id):
     if ep_id is None:
         return []
+    key = (vod_id, ep_id)
+    hit = _cache_get(QUALITY_LOCK, QUALITY_CACHE, key)
+    if hit is not None:
+        return hit
     j = api("/v2/api/vodInfo/epDetail", vodId=vod_id, vodEpId=ep_id)
     if not j.get("result"):
         return []
@@ -227,6 +353,7 @@ def quality_list(vod_id, ep_id):
             "name": o.get("showName") or str(o.get("vodResolution")),
             "default": bool(o.get("defaultSelect")),
         })
+    _cache_put(QUALITY_LOCK, QUALITY_CACHE, key, out)
     return out
 
 
